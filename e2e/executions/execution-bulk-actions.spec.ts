@@ -61,7 +61,15 @@ test.describe("Executions' view Bulk Actions", () => {
 
         test("Restart only on a filtered set of executions when using Select All", { tag: ["@journey-relancer-uniquement-les-executions-filtrees"] }, async ({executionsPage, executionsApi, page}) => {
             test.slow() // creating and resuming many executions
-            expect(page.getByRole("heading", {name: "Executions ", exact: true})).toBeVisible()
+            await expect(page.getByRole("heading", {name: "Executions ", exact: true})).toBeVisible()
+
+            const expectRowIdentity = async (state: ExecutionState, label: string) => {
+                const row = page.getByRole("row").nth(1)
+                await expect(row.getByRole("button", {name: `Filter executions by ${state} status`})).toBeVisible()
+                await expect(row.getByRole("cell", {name: executionsApi.flowId, exact: true})).toBeVisible()
+                await expect(row.getByRole("cell", {name: "company.team", exact: true})).toBeVisible()
+                await expect(row.getByRole("cell", {name: label, exact: true})).toBeVisible()
+            }
 
             await test.step(`Generate ${LABELED_COUNT} executions with the 'foo:bar' label and a single 'a:b' one`, async () => {
                 await executionsApi.generateExecutionsViaApi(LABELED_COUNT, [["foo", "bar"]])
@@ -77,6 +85,7 @@ test.describe("Executions' view Bulk Actions", () => {
 
                 await executionsPage.expectCountOfExecutionsToBe(PAGE_SIZE)
                 expect(await executionsPage.getTotalExecutionsCount()).toEqual(LABELED_COUNT)
+                await expectRowIdentity(ExecutionState.FAILED, "foo:bar")
             })
 
             await test.step("Call Restart using Select All on filtered 'FAILED' & 'foo:bar' executions", async () => {
@@ -90,6 +99,7 @@ test.describe("Executions' view Bulk Actions", () => {
 
                 // Restart is asynchronous — reload until the server has finished all of them.
                 await executionsPage.expectTotalExecutionsCountToBeAfterRefresh(LABELED_COUNT)
+                await expectRowIdentity(ExecutionState.SUCCESS, "foo:bar")
             })
 
             await test.step("Switch filter to label 'a:b' which should not be affected by the Restart action", async () => {
@@ -98,6 +108,7 @@ test.describe("Executions' view Bulk Actions", () => {
                 await executionsPage.setFilterByState(ExecutionState.FAILED)
 
                 await executionsPage.expectCountOfExecutionsToBe(1)
+                await expectRowIdentity(ExecutionState.FAILED, "a:b")
             })
         })
     })
