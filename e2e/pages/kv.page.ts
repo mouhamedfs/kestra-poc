@@ -94,8 +94,30 @@ export class KvPage extends BasePage {
         return this.page.locator("[data-test='kv-expiration-hint']")
     }
 
+    private static readonly TTL_PRESETS: Record<string, string> = {
+        "5 minutes": "PT5M",
+        "15 minutes": "PT15M",
+        "1 hour": "PT1H",
+        "12 hours": "PT12H",
+        "24 hours": "PT24H",
+        "48 hours": "PT48H",
+        "7 days": "PT168H",
+        "30 days": "PT720H",
+        "365 days": "PT8760H",
+    }
+
     async readTtl(): Promise<string> {
-        return this.page.locator("[data-test='kv-ttl'] [data-test='custom-duration']").inputValue()
+        const ttl = this.page.locator("[data-test='kv-ttl']")
+        const select = ttl.locator("[data-test='date-select']")
+        await expect(select).toBeVisible()
+        const label = (await select.innerText()).trim()
+        if (label in KvPage.TTL_PRESETS) {
+            return KvPage.TTL_PRESETS[label]
+        }
+        if (label === "Custom") {
+            return ttl.locator("[data-test='custom-duration']").inputValue()
+        }
+        return ""
     }
 
     async readType(): Promise<string> {
