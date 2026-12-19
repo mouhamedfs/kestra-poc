@@ -1,0 +1,446 @@
+package io.kestra.executor;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+import io.kestra.core.contexts.KestraContext;
+import io.kestra.core.exceptions.DeserializationException;
+import io.kestra.core.executor.command.ExecutionCommand;
+import io.kestra.core.metrics.MetricRegistry;
+import io.kestra.core.models.executions.*;
+import io.kestra.core.models.triggers.multipleflows.MultipleConditionStateStore;
+import io.kestra.core.notification.AsyncOperationAggregator;
+import io.kestra.core.queues.BroadcastQueueInterface;
+import io.kestra.core.queues.DispatchQueueInterface;
+import io.kestra.core.queues.QueueSubscriber;
+import io.kestra.core.runners.*;
+import io.kestra.core.runners.Executor;
+import io.kestra.core.server.AbstractService;
+import io.kestra.core.server.Metric;
+import io.kestra.core.server.ServiceStateChangeEvent;
+import io.kestra.core.server.ServiceType;
+import io.kestra.core.services.MaintenanceService;
+import io.kestra.core.utils.*;
+import io.kestra.executor.configuration.ExecutorConfiguration;
+import io.kestra.executor.handler.*;
+
+import io.micrometer.core.instrument.Timer;
+import io.micronaut.context.event.ApplicationEventPublisher;
+import jakarta.annotation.PostConstruct;
+import jakarta.inject.Inject;
+import jakarta.inject.Singleton;
+import lombok.extern.slf4j.Slf4j;
+
+import static io.kestra.core.utils.Rethrow.*;
+
+@Singleton
+@Slf4j
+public class DefaultExecutor extends AbstractService implements Executor {
+    private static final String UNABLE_TO_DESERIALIZE_AN_EXECUTION = "Unable to deserialize an execution: {}";
+    private static final Duration ASYNC_OPERATION_LEADER_LOOP_PERIOD = Duration.ofSeconds(10);
+
+    private final DispatchQueueInterface<Execution> executionQueue;
+    private final DispatchQueueInterface<ExecutionCommand> executionCommandQueue;
+    private final DispatchQueueInterface<ExecutionEvent> executionEventQueue;
+    private final DispatchQueueInterface<WorkerTaskResult> workerTaskResultQueue;
+    private final BroadcastQueueInterface<ExecutionKilled> killQueue;
+    private final DispatchQueueInterface<SubflowExecutionResult> subflowExecutionResultQueue;
+    private final DispatchQueueInterface<SubflowExecutionEnd> subflowExecutionEndQueue;
+    private final DispatchQueueInterface<MultipleConditionEvent> multipleConditionEventQueue;
+    private final DispatchQueueInterface<LoopExecutionEvent> loopExecutionEventQueue;
+
+    private final MaintenanceService maintenanceService;
+
+    private final MultipleConditionStateStore multipleConditionStateStore;
+
+    private final MetricRegistry metricRegistry;
+
+    private final AsyncOperationAggregator asyncOperationAggregator;
+
+    // The context captured at construction time.
+    // The static context returned by KestraContext.getContext() might change if the context is restarted inside the same JVM
+    // which can occur at least in tests.
+    private final KestraContext kestraContext;
+
+    private final ScheduledExecutorService scheduledExecutorService;
+    private final Clock clock;
+    private final ExecutorConfiguration executorConfiguration;
+    private final ExecutorCore executorCore;
+
+    // Thread-safe: populated by run() but iterated from maintenance listener and shutdown threads.
+    private final List<ScheduledFuture<?>> loopFutures = new CopyOnWriteArrayList<>();
+    private final List<Runnable> receiveCancellations = new CopyOnWriteArrayList<>();
+    private final List<QueueSubscriber<?>> queueSubscribers = new CopyOnWriteArrayList<>();
+    private final AtomicBoolean isPaused = new AtomicBoolean(false);
+
+    private final java.util.concurrent.ExecutorService messageExecutorService;
+    private final int numberOfThreads;
+
+    private Timer slaMonitorLoopTimer;
+    private Timer executionDelayLoopTimer;
+    private Timer multipleConditionPurgeLoopTimer;
+
+    @Inject
+    public DefaultExecutor(
+        ApplicationEventPublisher<ServiceStateChangeEvent> eventPublisher,
+        ExecutorsUtils executorsUtils,
+        Clock clock,
+        ExecutorConfiguration executorConfiguration,
+        KestraContext kestraContext,
+        DispatchQueueInterface<Execution> executionQueue,
+        DispatchQueueInterface<ExecutionCommand> executionCommandQueue,
+        DispatchQueueInterface<ExecutionEvent> executionEventQueue,
+        DispatchQueueInterface<WorkerTaskResult> workerTaskResultQueue,
+        BroadcastQueueInterface<ExecutionKilled> killQueue,
+        DispatchQueueInterface<SubflowExecutionResult> subflowExecutionResultQueue,
+        DispatchQueueInterface<SubflowExecutionEnd> subflowExecutionEndQueue,
+        DispatchQueueInterface<MultipleConditionEvent> multipleConditionEventQueue,
+        DispatchQueueInterface<LoopExecutionEvent> loopExecutionEventQueue,
+        ExecutorCore executorCore,
+        MaintenanceService maintenanceService,
+        MultipleConditionStateStore multipleConditionStateStore,
+        MetricRegistry metricRegistry,
+        AsyncOperationAggregator asyncOperationAggregator) {
+        super(ServiceType.EXECUTOR, eventPublisher);
+        this.clock = clock;
+        this.scheduledExecutorService = executorsUtils.singleThreadScheduledExecutor("executor-loops");
+
+        this.executorConfiguration = executorConfiguration;
+        this.kestraContext = kestraContext;
+        this.executionQueue = executionQueue;
+        this.executionCommandQueue = executionCommandQueue;
+        this.executionEventQueue = executionEventQueue;
+        this.workerTaskResultQueue = workerTaskResultQueue;
+        this.killQueue = killQueue;
+        this.subflowExecutionResultQueue = subflowExecutionResultQueue;
+        this.subflowExecutionEndQueue = subflowExecutionEndQueue;
+        this.multipleConditionEventQueue = multipleConditionEventQueue;
+        this.loopExecutionEventQueue = loopExecutionEventQueue;
+        this.executorCore = executorCore;
+        this.maintenanceService = maintenanceService;
+        this.multipleConditionStateStore = multipleConditionStateStore;
+        this.metricRegistry = metricRegistry;
+        this.asyncOperationAggregator = asyncOperationAggregator;
+
+        // By default, we start available processors count threads with a minimum of 8.
+        // This executor is shared for the worker task result, execution event and execution command queues.
+        int threadCount = executorConfiguration.threadCount() != null ? executorConfiguration.threadCount() : 0;
+        this.numberOfThreads = threadCount != 0 ? threadCount : Math.max(8, kestraContext.getAllocatedCpuCores() * 2);
+        this.messageExecutorService = executorsUtils.maxCachedThreadPool(numberOfThreads, "executor-message-executor");
+
+        setState(ServiceState.CREATED);
+    }
+
+    @PostConstruct
+    public void initMetrics() {
+        // create metrics to store thread count
+        this.metricRegistry.gauge(MetricRegistry.METRIC_EXECUTOR_THREAD_COUNT, MetricRegistry.METRIC_EXECUTOR_THREAD_COUNT_DESCRIPTION, numberOfThreads);
+
+        // init internal timers
+        this.slaMonitorLoopTimer = this.metricRegistry.timer(MetricRegistry.METRIC_EXECUTOR_SLA_MONITOR_LOOP_DURATION, MetricRegistry.METRIC_EXECUTOR_SLA_MONITOR_LOOP_DURATION_DESCRIPTION);
+        this.executionDelayLoopTimer = this.metricRegistry
+            .timer(MetricRegistry.METRIC_EXECUTOR_EXECUTION_DELAY_LOOP_DURATION, MetricRegistry.METRIC_EXECUTOR_EXECUTION_DELAY_LOOP_DURATION_DESCRIPTION);
+        this.multipleConditionPurgeLoopTimer = this.metricRegistry
+            .timer(MetricRegistry.METRIC_EXECUTOR_MULTIPLE_CONDITION_PURGE_LOOP_DURATION, MetricRegistry.METRIC_EXECUTOR_MULTIPLE_CONDITION_PURGE_LOOP_DURATION_DESCRIPTION);
+    }
+
+    @Override
+    public Set<Metric> getMetrics() {
+        if (this.metricRegistry == null) {
+            // can arrive if called before the instance is fully created
+            return Collections.emptySet();
+        }
+
+        Stream<String> metrics = Stream.of(
+            MetricRegistry.METRIC_EXECUTOR_THREAD_COUNT
+        );
+
+        return metrics
+            .flatMap(metric -> Optional.ofNullable(metricRegistry.findGauge(metric)).stream())
+            .map(Metric::of)
+            .collect(Collectors.toSet());
+    }
+
+    @Override
+    public void run() {
+        guardedStart(this::doRun, () ->
+        {
+            if (this.maintenanceService.isInMaintenanceMode()) {
+                enterMaintenance();
+            } else {
+                setState(ServiceState.RUNNING);
+            }
+            log.info("Executor started with {} thread(s)", numberOfThreads);
+        });
+    }
+
+    private void doRun() {
+        // listen to executor related queues
+        this.queueSubscribers.addFirst(this.executionQueue.subscriber().subscribe(this::executionQueue));
+        this.queueSubscribers.addFirst(
+            this.executionEventQueue.subscriber().subscribeBatch(
+                events -> processPerExecution(events, ExecutionEvent::executionId, this::executionEventQueue)
+            )
+        );
+        // Grouped by execution: joining a later sibling's result (e.g. a failing task) before an earlier one can
+        // terminate a flowable, and silently drop the earlier task's outputs, which are never joined afterward.
+        this.queueSubscribers.addFirst(
+            this.workerTaskResultQueue.subscriber().subscribeBatch(
+                results -> processPerExecution(results, result -> result.getTaskRun().getExecutionId(), this::workerTaskResultQueue)
+            )
+        );
+        // In parallel because every Create holds a webhook or API call waiting for its processed event (kestra-ee#13087).
+        this.queueSubscribers.addFirst(
+            this.executionCommandQueue.subscriber().subscribeBatch(
+                commands -> processPerExecution(commands, ExecutionCommand::executionId, this::executionCommandQueue)
+            )
+        );
+        this.queueSubscribers.addFirst(this.subflowExecutionResultQueue.subscriber().subscribe(this::subflowExecutionResultQueue));
+        this.queueSubscribers.addFirst(this.subflowExecutionEndQueue.subscriber().subscribeBatch(this::subflowExecutionEndQueue));
+        this.queueSubscribers.addFirst(this.multipleConditionEventQueue.subscriber().subscribe(this::multipleConditionEventQueue));
+        this.queueSubscribers.addFirst(this.loopExecutionEventQueue.subscriber().subscribe(this::loopExecutionEventQueue));
+        this.queueSubscribers.addFirst(this.killQueue.subscriber().subscribe(this::killQueue));
+
+        // Register maintenance listener
+        this.receiveCancellations.add(this.maintenanceService.listen(new MaintenanceService.MaintenanceListener() {
+            @Override
+            public void onMaintenanceModeEnter() {
+                DefaultExecutor.this.enterMaintenance();
+            }
+
+            @Override
+            public void onMaintenanceModeExit() {
+                DefaultExecutor.this.exitMaintenance();
+            }
+        })::dispose);
+
+        // A stop may have timed out waiting for this startup and already closed the scheduled
+        // pool — don't schedule the loops or start their watchers on it.
+        if (isStopRequested()) {
+            return;
+        }
+
+        watchForFatalFailure("delay", scheduleLoop(this::executionDelayLoop, executorConfiguration.executionDelayLoopPeriodicityMs()));
+        watchForFatalFailure("sla-monitor", scheduleLoop(this::executionSLAMonitorLoop, executorConfiguration.monitorSlaLoopPeriodicityMs()));
+        watchForFatalFailure("multiple-condition-purge", scheduleLoop(this::multipleConditionPurgeLoop, executorConfiguration.multipleConditionPurgeLoopPeriodicityMs()));
+        scheduleLoop(this::asyncOperationLeaderLoop, ASYNC_OPERATION_LEADER_LOOP_PERIOD.toMillis());
+    }
+
+    private ScheduledFuture<?> scheduleLoop(Runnable loop, long periodMs) {
+        ScheduledFuture<?> future = scheduledExecutorService.scheduleAtFixedRate(loop, 0, periodMs, TimeUnit.MILLISECONDS);
+        loopFutures.add(future);
+        return future;
+    }
+
+    private void watchForFatalFailure(String loopName, ScheduledFuture<?> future) {
+        Thread.ofVirtual().name("executor-" + loopName + "-exception-watcher").start(() ->
+        {
+            Await.until(future::isDone);
+
+            try {
+                future.get();
+            } catch (CancellationException ignored) {
+
+            } catch (ExecutionException | InterruptedException e) {
+                // An exception during shutdown is teardown noise (e.g. closed datasource), not a reason to escalate.
+                // We avoid closing the Executor if the exception is a CannotCreateTransactionException as it may be transient
+                if (!isStopRequested() && e.getCause() != null && !e.getCause().getClass().getSimpleName().equals("CannotCreateTransactionException")) {
+                    log.error("Executor fatal exception in the {} loop", loopName, e);
+                    close();
+                    kestraContext.shutdown();
+                }
+            }
+        });
+    }
+
+    private <T> void processPerExecution(
+        List<Either<T, DeserializationException>> messages,
+        Function<T, String> executionId,
+        Consumer<Either<T, DeserializationException>> handler) {
+        Predicate<Either<T, DeserializationException>> hasExecutionId = either -> either.isLeft() && executionId.apply(either.getLeft()) != null;
+
+        List<CompletableFuture<Void>> perExecutionFutures = messages.stream()
+            .filter(hasExecutionId)
+            .collect(Collectors.groupingBy(either -> executionId.apply(either.getLeft())))
+            .values()
+            .stream()
+            .map(eithers -> CompletableFuture.runAsync(() -> eithers.forEach(handler), messageExecutorService))
+            .toList();
+
+        // An invalid command can have no execution id, which groupingBy rejects.
+        messages.stream()
+            .filter(hasExecutionId.negate())
+            .forEach(handler);
+
+        CompletableFuture.allOf(perExecutionFutures.toArray(CompletableFuture[]::new)).join();
+    }
+
+    private void executionQueue(Either<Execution, DeserializationException> either) {
+        if (either.isRight()) {
+            log.error(UNABLE_TO_DESERIALIZE_AN_EXECUTION, either.getRight().getMessage());
+            return;
+        }
+        executorCore.onExecution(either.getLeft());
+    }
+
+    private void executionCommandQueue(Either<ExecutionCommand, DeserializationException> either) {
+        if (either.isRight()) {
+            log.error(UNABLE_TO_DESERIALIZE_AN_EXECUTION, either.getRight().getMessage());
+            return;
+        }
+        executorCore.onExecutionCommand(either.getLeft());
+    }
+
+    private void executionEventQueue(Either<ExecutionEvent, DeserializationException> either) {
+        if (either.isRight()) {
+            log.error(UNABLE_TO_DESERIALIZE_AN_EXECUTION, either.getRight().getMessage());
+            return;
+        }
+        executorCore.onExecutionEvent(either.getLeft());
+    }
+
+    private void workerTaskResultQueue(Either<WorkerTaskResult, DeserializationException> either) {
+        if (either.isRight()) {
+            log.error("Unable to deserialize a worker task result: {}", either.getRight().getMessage(), either.getRight());
+            return;
+        }
+        executorCore.onWorkerTaskResult(either.getLeft());
+    }
+
+    private void killQueue(Either<ExecutionKilled, DeserializationException> either) {
+        if (either.isRight()) {
+            log.error("Unable to deserialize a killed execution: {}", either.getRight().getMessage());
+            return;
+        }
+        executorCore.onExecutionKilled(either.getLeft());
+    }
+
+    private void subflowExecutionResultQueue(Either<SubflowExecutionResult, DeserializationException> either) {
+        if (either.isRight()) {
+            log.error("Unable to deserialize a subflow execution result: {}", either.getRight().getMessage());
+            return;
+        }
+        executorCore.onSubflowExecutionResult(either.getLeft());
+    }
+
+    private void subflowExecutionEndQueue(List<Either<SubflowExecutionEnd, DeserializationException>> eithers) {
+        // Process the batch grouped by parent execution id, in sorted id order: every executor then acquires the
+        // per-parent `executions` FOR UPDATE locks in the same order, so concurrent executors handling overlapping
+        // parents can no longer form a lock cycle under heavy subflow fan-out.
+        Map<String, List<SubflowExecutionEnd>> messagesByParent = new TreeMap<>();
+        for (Either<SubflowExecutionEnd, DeserializationException> either : eithers) {
+            if (either.isRight()) {
+                log.error("Unable to deserialize a subflow execution end: {}", either.getRight().getMessage());
+                continue;
+            }
+            messagesByParent.computeIfAbsent(either.getLeft().parentExecutionId(), ignored -> new ArrayList<>()).add(either.getLeft());
+        }
+        messagesByParent.values().forEach(messages -> messages.forEach(executorCore::onSubflowExecutionEnd));
+    }
+
+    private void multipleConditionEventQueue(Either<MultipleConditionEvent, DeserializationException> either) {
+        if (either.isRight()) {
+            log.error("Unable to deserialize a multiple condition event: {}", either.getRight().getMessage());
+            return;
+        }
+        executorCore.onMultipleConditionEvent(either.getLeft());
+    }
+
+    private void loopExecutionEventQueue(Either<LoopExecutionEvent, DeserializationException> either) {
+        if (either.isRight()) {
+            log.error("Unable to deserialize a loop execution event: {}", either.getRight().getMessage());
+            return;
+        }
+        executorCore.onLoopExecutionEvent(either.getLeft());
+    }
+
+    /**
+     * ExecutionDelay is currently two types of execution:
+     * <br/>
+     * - Paused flow that will be restarted after an interval/timeout
+     * <br/>
+     * - Failed flow that will be retried after an interval
+     **/
+    private void executionDelayLoop() {
+        if (isStopRequested() || this.isPaused.get()) {
+            return;
+        }
+
+        executionDelayLoopTimer.record(() -> executorCore.onExpiredExecutionDelays(clock.instant()));
+    }
+
+    private void executionSLAMonitorLoop() {
+        if (isStopRequested() || this.isPaused.get()) {
+            return;
+        }
+
+        slaMonitorLoopTimer.record(() -> executorCore.onExpiredSLAMonitors(clock.instant()));
+    }
+
+    private void multipleConditionPurgeLoop() {
+        if (isStopRequested() || this.isPaused.get()) {
+            return;
+        }
+
+        multipleConditionPurgeLoopTimer.record(() -> multipleConditionStateStore.purgeExpired(clock.instant()));
+    }
+
+    // Unlike the other loops, a failed election must not end the loop: the next tick retries it.
+    private void asyncOperationLeaderLoop() {
+        if (isStopRequested()) {
+            return;
+        }
+
+        try {
+            asyncOperationAggregator.start();
+        } catch (RuntimeException e) {
+            log.warn("Unable to elect the async operation aggregator leader, retrying in {}", ASYNC_OPERATION_LEADER_LOOP_PERIOD, e);
+        }
+    }
+
+    private void enterMaintenance() {
+        this.queueSubscribers.forEach(QueueSubscriber::pause);
+
+        this.isPaused.set(true);
+        this.setState(ServiceState.MAINTENANCE);
+    }
+
+    private void exitMaintenance() {
+        this.queueSubscribers.forEach(QueueSubscriber::resume);
+
+        this.isPaused.set(false);
+        this.setState(ServiceState.RUNNING);
+    }
+
+    @Override
+    protected ServiceState doStop() {
+        // AbstractService.stop() already waited for any in-flight startup, so nothing can be
+        // created past this point; the loops and watchers see the stop via isStopRequested().
+        try {
+            this.receiveCancellations.forEach(Runnable::run);
+            this.queueSubscribers.forEach(QueueSubscriber::close);
+        } finally {
+            // Always stop the scheduled loops: leaving them running after the context is closed makes
+            // them fail on the closed datasource and escalate to an application shutdown.
+            try {
+                ExecutorsUtils.closeScheduledThreadPool(
+                    scheduledExecutorService,
+                    Duration.ofSeconds(5),
+                    loopFutures
+                );
+            } finally {
+                // Released here rather than on bean destruction, while the lock table can still be reached.
+                asyncOperationAggregator.stop();
+            }
+        }
+        return ServiceState.TERMINATED_GRACEFULLY;
+    }
+}
