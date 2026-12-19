@@ -39,7 +39,12 @@ test("dragging across the logs chart filters the logs to that window, Escape cle
         const brushed = new URL(page.url()).searchParams
         expect(brushed.get(TIME_RANGE_KEY)).toBeNull()
         expect(Date.parse(brushed.get(BRUSH_END_KEY)!)).toBeGreaterThan(Date.parse(brushed.get(BRUSH_START_KEY)!))
+        const logRow = page.locator(".line").filter({has: page.locator(".log-message", {hasText: "Hello input: test"})}).first()
         await expect(page.getByText("Hello input: test").first()).toBeVisible()
+        await expect(logRow.locator(".log-message")).toHaveText("Hello input: test")
+        await expect(logRow.locator("[data-test='log-line-filter-level']")).toHaveText("Info")
+        await expect(logRow.locator(".log-meta").filter({hasText: "namespace"}).getByRole("button")).toHaveText("company.team")
+        await expect(logRow.locator(".log-meta").filter({hasText: "flowId"}).getByRole("button")).toHaveText(flowId)
 
         await page.keyboard.press("Escape")
         await expect.poll(() => new URL(page.url()).searchParams.get(TIME_RANGE_KEY)).toBe("PT24H")
