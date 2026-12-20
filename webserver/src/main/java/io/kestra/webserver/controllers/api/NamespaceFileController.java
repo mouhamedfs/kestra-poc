@@ -55,6 +55,9 @@ public class NamespaceFileController {
     // Maximum length of a single file-name component on common filesystems (e.g. 255 bytes on ext4).
     private static final int MAX_FILE_NAME_LENGTH = 255;
 
+    // A revision is listed under the second it was written in: only the first part of a second is safe to confirm.
+    private static final long REVISION_CONFIRM_WINDOW_MS = 600;
+
     @Inject
     private TenantService tenantService;
     @Inject
@@ -270,7 +273,16 @@ public class NamespaceFileController {
         }
 
         Namespace namespaceStorage = namespaceFactory.of(tenantId, namespace);
-        return namespaceStorage.putFile(Path.of(path.getPath()), inputStream);
+        Path storagePath = Path.of(path.getPath());
+        boolean overwrite = namespaceStorage.exists(storagePath);
+        List<NamespaceFile> stored = namespaceStorage.putFile(storagePath, inputStream);
+
+        // An overwrite written late in a second may be listed under the next one: do not confirm a revision
+        // that could be reported under the wrong second.
+        if (overwrite && System.currentTimeMillis() % 1000 >= REVISION_CONFIRM_WINDOW_MS) {
+            throw new HttpStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "The revision of '%s' could not be confirmed.".formatted(filePath));
+        }
+        return stored;
     }
 
     protected void importFlow(String tenantId, String source) throws FlowProcessingException {
