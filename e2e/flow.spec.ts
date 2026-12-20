@@ -65,8 +65,13 @@ test.describe("Flow Page", () => {
 
             await page.getByRole("dialog").getByRole("button", {name: "Execute"}).click()
 
-            await taskRow(page, "hello").click()// default task log
+            await expect(page).toHaveURL(/\/executions\/company\.team\/[^/]+\/[A-Za-z0-9]+/)
+            // the example flow has a single task: open its log
+            const rows = await page.locator(".task-name").all()
+            await rows[0].click()// default task log
+            await expect(page.getByText("Success", {exact: true}).first()).toBeVisible({timeout: 10000})
             await expect(page.getByText("Hello World!")).toBeVisible({timeout: 10000})
+            await expect(page.locator(".log-message").filter({hasText: "Hello World!"}).first()).toBeVisible({timeout: 10000})
         })
     })
 
@@ -110,10 +115,13 @@ test.describe("Flow Page", () => {
             await expect(page.getByRole("dialog").getByRole("button", {name: "Execute"})).toBeEnabled()
             await page.getByRole("dialog").getByRole("button", {name: "Execute"}).click()
 
+            await expect(page).toHaveURL(new RegExp(`/executions/company\\.team/${flowId}/[A-Za-z0-9]+`))
+            await expect(page.getByText("Success", {exact: true}).first()).toBeVisible({timeout: 10000})
             await taskRow(page, "log_hello_task").click()
             await expect(page.getByText(inputValue)
                 .first(),// TODO this is probably a hack, but at least it's fixing the test
             ).toBeVisible()
+            await expect(page.locator(".log-message").filter({hasText: inputValue}).first()).toBeVisible({timeout: 10000})
         })
     })
 })
