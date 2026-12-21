@@ -9,6 +9,11 @@ export class ExecutionsApi extends BaseApi {
         super(requests, baseURL)
     }
 
+    /** The execution the fixture started, i.e. the first one this helper created. */
+    get firstExecutionId(): string {
+        return this.executionIds[0]
+    }
+
     async generateExecutionViaApi(labels: [string, string][] = []) {
         const formData = new FormData()
         formData.append("INPUT_A", "test")
@@ -62,6 +67,22 @@ export class ExecutionsApi extends BaseApi {
     /** Concurrent bulk variant of {@link generateExecutionViaApi} — the calls are independent. */
     async generateExecutionsViaApi(count: number, labels: [string, string][] = []) {
         await Promise.all(Array.from({length: count}, () => this.generateExecutionViaApi(labels)))
+    }
+
+    /** The execution as the server stores it: its state and the task runs that were started. */
+    async getExecutionViaApi(executionId: string): Promise<{state: {current: string}, taskRunList?: {taskId: string, state: {current: string}}[]}> {
+        const response = await this.request.get(`${this.apiUrl}/executions/${executionId}`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": ExecutionsApi.AUTH,
+            },
+        })
+
+        if (response.status() !== 200) {
+            throw new Error(`Reading execution ${executionId} failed with HTTP ${response.status()}`)
+        }
+
+        return response.json()
     }
 
     async removeExecutionsViaApi() {

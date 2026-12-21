@@ -1,11 +1,13 @@
 import {test as base} from "./auth"
 import {ExecutionsPage} from "../pages/executions.page"
+import {ExecutionPage} from "../pages/execution.page"
 import {ExecutionsApi} from "../api/executions.api"
 import {FlowsApi} from "../api/flows.api"
 
 type ExecutionsFixtures = {
   executionsApi: ExecutionsApi,
   executionsPage: ExecutionsPage,
+  executionPage: ExecutionPage,
   flow: {fileName: string, flowId: string}
 };
 
@@ -51,6 +53,9 @@ export const test = base.extend<ExecutionsFixtures>({
         const executionsPage = new ExecutionsPage(page)
 
         await use(executionsPage)
+    },
+    executionPage: async ({page}, use) => {
+        await use(new ExecutionPage(page))
     },
 })
 
