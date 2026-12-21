@@ -1,0 +1,11 @@
+id: long-running-then-log
+namespace: company.team
+
+tasks:
+  - id: wait
+    type: io.kestra.plugin.core.flow.Sleep
+    duration: PT5M
+
+  - id: never_started
+    type: io.kestra.plugin.core.log.Log
+    message: "This task must not start after a kill"
