@@ -20,7 +20,12 @@ test.describe("KV Store — expiration on edit", () => {
         await expect(kvPage.expirationHint()).toContainText("Currently expires on")
         expect(await kvPage.readTtl()).toMatch(/^PT/)
 
+        await expect.poll(() => kvPage.readValue("STRING")).toBe("until-the-hour")
+        await kvPage.fillValue("STRING", "after-the-edit")
         await kvPage.save()
+
+        const stored = await kvApi.getKvViaApi(key)
+        expect(stored.value).toBe("after-the-edit")
 
         const after = await kvApi.getExpirationDateViaApi(key)
         expect(after).toBeDefined()
