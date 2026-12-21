@@ -67,8 +67,9 @@ test.describe("Flow Page", () => {
 
             await expect(page).toHaveURL(/\/executions\/company\.team\/[^/]+\/[A-Za-z0-9]+/)
             // the example flow has a single task: open its log
-            const rows = await page.locator(".task-name").all()
-            await rows[0].click()// default task log
+            // `.all()` snapshots the DOM without waiting, so it returns [] while the Gantt is
+            // still loading; `.first()` auto-waits for the task row to render before clicking.
+            await page.locator(".task-name").first().click()// default task log
             await expect(page.getByText("Success", {exact: true}).first()).toBeVisible({timeout: 10000})
             await expect(page.getByText("Hello World!")).toBeVisible({timeout: 10000})
             await expect(page.locator(".log-message").filter({hasText: "Hello World!"}).first()).toBeVisible({timeout: 10000})
