@@ -1,6 +1,8 @@
 import {test as base} from "./auth"
 import {ExecutionsPage} from "../pages/executions.page"
 import {ExecutionPage} from "../pages/execution.page"
+import {FlowsPage} from "../pages/flows.page"
+import {FlowPage} from "../pages/flow.page"
 import {ExecutionsApi} from "../api/executions.api"
 import {FlowsApi} from "../api/flows.api"
 
@@ -8,6 +10,9 @@ type ExecutionsFixtures = {
   executionsApi: ExecutionsApi,
   executionsPage: ExecutionsPage,
   executionPage: ExecutionPage,
+  flowsApi: FlowsApi,
+  flowsPage: FlowsPage,
+  flowPage: FlowPage,
   flow: {fileName: string, flowId: string}
 };
 
@@ -56,6 +61,16 @@ export const test = base.extend<ExecutionsFixtures>({
     },
     executionPage: async ({page}, use) => {
         await use(new ExecutionPage(page))
+    },
+    // Acts on the flow `executionsApi` created; that fixture still owns its removal.
+    flowsApi: async ({request, baseURL}, use) => {
+        await use(new FlowsApi(request, baseURL))
+    },
+    flowsPage: async ({page}, use) => {
+        await use(new FlowsPage(page))
+    },
+    flowPage: async ({page}, use) => {
+        await use(new FlowPage(page))
     },
 })
 
