@@ -20,17 +20,23 @@ export class FlowsPage extends BasePage {
     }
 
     async selectFlow(flowId: string) {
+        // The "Select this row" checkbox input is visually hidden: its wrapping label is what takes the click.
         await this.row(flowId).locator("label.kel-checkbox").click()
     }
 
     async disableSelectedFlows() {
-        await this.page.getByRole("button", {name: "Disable"}).click()
+        await this.page.getByRole("button", {name: "Disable", exact: true}).click()
         await this.confirmBulkAction("/flows/disable/by-ids")
     }
 
     async enableSelectedFlows() {
-        await this.page.getByRole("button", {name: "Enable"}).click()
+        await this.page.getByRole("button", {name: "Enable", exact: true}).click()
         await this.confirmBulkAction("/flows/enable/by-ids")
+    }
+
+    /** Opens, from the flow's row, the same Execute dialog as the flow page (`FlowPage`). */
+    async openExecuteDialogFromRow(flowId: string) {
+        await this.row(flowId).getByRole("button", {name: "Execute", exact: true}).click()
     }
 
     async openFlow(flowId: string) {

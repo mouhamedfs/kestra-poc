@@ -16,6 +16,16 @@ export class FlowPage extends BasePage {
         return this.executeDialog.getByRole("button", {name: "Execute", exact: true})
     }
 
+    async expectExecuteDialogOpen() {
+        await expect(this.executeDialog).toBeVisible()
+    }
+
+    async closeExecuteDialog() {
+        await this.executeDialog.getByRole("button", {name: "Cancel", exact: true}).click()
+
+        await expect(this.executeDialog).toBeHidden()
+    }
+
     async openExecuteDialog() {
         await this.page.getByRole("button", {name: "Execute", exact: true}).click()
 
