@@ -45,6 +45,26 @@ export class ExecutionsApi extends BaseApi {
         return responseJson["id"] as string
     }
 
+    /** Asks the server to run the flow and returns its raw answer, refusal included; an accepted run is cleaned up like the others. */
+    async requestExecutionViaApi() {
+        const formData = new FormData()
+        formData.append("INPUT_A", "test")
+
+        const response = await this.request.post(`${this.apiUrl}/executions/${shared.namespace}/${this.flowId}`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": ExecutionsApi.AUTH,
+            },
+            multipart: formData,
+        })
+
+        if (response.ok()) {
+            this.executionIds.push((await response.json())["id"])
+        }
+
+        return response
+    }
+
     async generateWebhookExecutionViaApi(key: string, headers: Record<string, string> = {}) {
         const response = await this.request.get(`${this.apiUrl}/executions/webhook/${shared.namespace}/${this.flowId}/${key}`, {
             headers: {
@@ -83,6 +103,36 @@ export class ExecutionsApi extends BaseApi {
         }
 
         return response.json()
+    }
+
+    /** The executions the server holds for this helper's flow, whoever started them. */
+    async searchExecutionIdsOfFlowViaApi(): Promise<string[]> {
+        const response = await this.request.get(`${this.apiUrl}/executions/search`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": ExecutionsApi.AUTH,
+            },
+            params: {
+                "filters[namespace][EQUALS]": shared.namespace,
+                "filters[flowId][EQUALS]": this.flowId,
+                "size": 100,
+            },
+        })
+
+        if (response.status() !== 200) {
+            throw new Error(`Searching executions of ${this.flowId} failed with HTTP ${response.status()}`)
+        }
+
+        return (await response.json()).results.map((execution: {id: string}) => execution.id)
+    }
+
+    /** Hands executions started from the UI over to {@link removeExecutionsViaApi}. */
+    async trackExecutionsOfFlowViaApi() {
+        for (const executionId of await this.searchExecutionIdsOfFlowViaApi()) {
+            if (!this.executionIds.includes(executionId)) {
+                this.executionIds.push(executionId)
+            }
+        }
     }
 
     async removeExecutionsViaApi() {

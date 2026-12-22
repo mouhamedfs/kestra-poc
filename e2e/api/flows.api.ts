@@ -11,6 +11,7 @@ export type StoredFlow = {
     namespace: string;
     source: string;
     revision: number;
+    disabled: boolean;
 }
 
 export class FlowsApi extends BaseApi {
@@ -72,6 +73,28 @@ export class FlowsApi extends BaseApi {
         }
 
         return response.json()
+    }
+
+    async disableFlowViaApi(namespace: string, flowId: string) {
+        await this.toggleFlowViaApi("disable", namespace, flowId)
+    }
+
+    async enableFlowViaApi(namespace: string, flowId: string) {
+        await this.toggleFlowViaApi("enable", namespace, flowId)
+    }
+
+    private async toggleFlowViaApi(action: "disable" | "enable", namespace: string, flowId: string) {
+        const response = await this.request.post(`${this.apiUrl}/flows/${action}/by-ids`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": FlowsApi.AUTH,
+            },
+            data: [{namespace, id: flowId}],
+        })
+
+        if (response.status() !== 200) {
+            throw new Error(`Flow ${action} of ${namespace}.${flowId} failed with HTTP ${response.status()}: ${await response.text()}`)
+        }
     }
 
     async removeFlowsViaApi() {
