@@ -105,6 +105,26 @@ export class ExecutionsApi extends BaseApi {
         return response.json()
     }
 
+    /** Asks the server for one execution and returns its raw answer, a missing execution included. */
+    async requestStoredExecutionViaApi(executionId: string) {
+        return this.request.get(`${this.apiUrl}/executions/${executionId}`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": ExecutionsApi.AUTH,
+            },
+        })
+    }
+
+    /** Asks the server for the logs of one execution and returns its raw answer. */
+    async requestLogsViaApi(executionId: string) {
+        return this.request.get(`${this.apiUrl}/logs/${executionId}`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": ExecutionsApi.AUTH,
+            },
+        })
+    }
+
     /** The executions the server holds for this helper's flow, whoever started them. */
     async searchExecutionIdsOfFlowViaApi(): Promise<string[]> {
         const response = await this.request.get(`${this.apiUrl}/executions/search`, {

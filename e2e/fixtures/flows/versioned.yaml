@@ -1,0 +1,10 @@
+id: my-versioned-flow-1
+namespace: company.team
+description: "Purpose of First version"
+inputs:
+  - id: INPUT_A
+    type: STRING
+tasks:
+  - id: log_version_task
+    type: io.kestra.plugin.core.log.Log
+    message: "First version: {{ inputs.INPUT_A }}"

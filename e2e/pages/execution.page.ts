@@ -20,6 +20,15 @@ export class ExecutionPage extends BasePage {
         await expect(this.page.locator(".execution-banner__status")).toHaveText(state)
     }
 
+    get logMessages() {
+        // The message is a bare `pre`, with no role, label or test attribute of its own.
+        return this.page.locator(".log-message")
+    }
+
+    async openLogs() {
+        await this.page.getByRole("tab", {name: "Logs", exact: true}).click()
+    }
+
     async clickOnKillCurrentOnly() {
         await this.actionsMenu.click()
         await this.page.getByRole("menuitem", {name: "Kill current only"}).click()

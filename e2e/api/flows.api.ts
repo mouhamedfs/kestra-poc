@@ -75,6 +75,50 @@ export class FlowsApi extends BaseApi {
         return response.json()
     }
 
+    /** Asks the server for one version of the flow and returns its raw answer, a missing version included. */
+    async requestFlowRevisionViaApi(namespace: string, flowId: string, revision: number) {
+        return this.request.get(`${this.apiUrl}/flows/${namespace}/${flowId}`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": FlowsApi.AUTH,
+            },
+            params: {source: "true", revision},
+        })
+    }
+
+    /** Asks the server for the current version of the flow and returns its raw answer. */
+    async requestFlowViaApi(namespace: string, flowId: string) {
+        return this.request.get(`${this.apiUrl}/flows/${namespace}/${flowId}`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": FlowsApi.AUTH,
+            },
+            params: {source: "true"},
+        })
+    }
+
+    /** Asks the server for every version of the flow, with its content, and returns its raw answer. */
+    async requestFlowRevisionsViaApi(namespace: string, flowId: string) {
+        return this.request.get(`${this.apiUrl}/flows/${namespace}/${flowId}/revisions`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": FlowsApi.AUTH,
+            },
+        })
+    }
+
+    /** Saves the flow with this content, which writes a new version, and returns the raw answer. It is also the call the Restore button sends. */
+    async requestFlowUpdateViaApi(namespace: string, flowId: string, source: string) {
+        return this.request.put(`${this.apiUrl}/flows/${namespace}/${flowId}`, {
+            headers: {
+                "Content-Type": "application/x-yaml",
+                "Accept": "application/json",
+                "Authorization": FlowsApi.AUTH,
+            },
+            data: source,
+        })
+    }
+
     async disableFlowViaApi(namespace: string, flowId: string) {
         await this.toggleFlowViaApi("disable", namespace, flowId)
     }
