@@ -18,7 +18,7 @@ export class FlowPage extends BasePage {
     }
 
     // The two sides are Monaco's own editors: same role, no label or test attribute, so only their class tells them apart.
-    /** The left side of the comparison in the Revisions tab: the version picked with {@link selectRevision}. */
+    /** The left side of the comparison in the Revisions tab: the older version, unless one was picked. */
     get selectedRevisionContent() {
         return this.revisionDiff.locator(".editor.original")
     }
@@ -28,6 +28,7 @@ export class FlowPage extends BasePage {
         return this.revisionDiff.locator(".editor.modified")
     }
 
+    /** The version picked on the right side of the comparison. */
     get comparedRevision() {
         return this.page.locator('[data-test="revision-right"]')
     }
@@ -39,46 +40,50 @@ export class FlowPage extends BasePage {
     async openRevisions() {
         await this.page.getByRole("tab", {name: "Revisions", exact: true}).click()
 
-        await expect(this.revisionDiff).toBeVisible()
+        await expect(this.revisionDiff, "the comparison of two versions is shown").toBeVisible()
     }
 
     async openEditor() {
         await this.page.getByRole("tab", {name: "Edit", exact: true}).click()
 
-        await expect(this.page).toHaveURL(/\/flows\/edit\/[^/]+\/[^/]+\/edit/)
+        await expect(this.page, "the editor of the flow opens").toHaveURL(/\/flows\/edit\/[^/]+\/[^/]+\/edit/)
     }
 
-    async selectRevision(revision: number) {
-        await this.page.locator('[data-test="revision-left"]').click()
+    /** Picks a version on one side of the comparison, whose list must offer exactly `offered` (it leaves out the version shown on the other side). */
+    async selectRevision(side: "left" | "right", revision: number, offered: string[]) {
+        await this.page.locator(`[data-test="revision-${side}"]`).click()
 
         await expect.poll(
             () => this.page.getByRole("option").getByText(/^\s*Revision \d+/).allInnerTexts(),
-            {message: `Revision ${revision} is offered in the list of versions`},
-        ).toContain(`Revision ${revision}`)
+            {message: `versions offered on the ${side} side, to pick revision ${revision}`},
+        ).toEqual(offered)
         await this.page.getByRole("option")
             .filter({has: this.page.getByText(`Revision ${revision}`, {exact: true})})
             .click()
     }
 
-    /** Restores the version picked with {@link selectRevision}. */
-    async restoreSelectedRevision(namespace: string, flowId: string, revision: number) {
-        const restoreButton = this.page.getByTestId("restore-left")
-        await expect(restoreButton).toBeEnabled()
+    /** Restores the version picked on that side with {@link selectRevision}. */
+    async restoreSelectedRevision(side: "left" | "right", namespace: string, flowId: string, revision: number) {
+        const restoreButton = this.page.getByTestId(`restore-${side}`)
+        await expect(restoreButton, `the ${side} Restore button is enabled for revision ${revision}`).toBeEnabled()
         await restoreButton.click()
 
         const confirmation = this.page.getByRole("dialog", {name: "Confirmation"})
-        await expect(confirmation).toContainText(`restore the revision ${revision}?`)
+        await expect(confirmation, "the confirmation names the version to restore").toContainText(`restore the revision ${revision}?`)
 
-        const saveStatuses: number[] = []
+        const saves: Response[] = []
         const recordSave = (response: Response) => {
             if (response.request().method() === "PUT" && new URL(response.url()).pathname.endsWith(`/flows/${namespace}/${flowId}`)) {
-                saveStatuses.push(response.status())
+                saves.push(response)
             }
         }
         this.page.on("response", recordSave)
         await confirmation.getByRole("button", {name: "OK", exact: true}).click()
 
-        await expect.poll(() => saveStatuses, {message: "HTTP statuses of the saves the Restore button sent"}).toEqual([200])
+        await expect.poll(
+            () => Promise.all(saves.map(async (save) => save.ok() ? {status: save.status()} : {status: save.status(), body: await save.text()})),
+            {message: `answers of the server to the saves the ${side} Restore button sent`},
+        ).toEqual([{status: 200}])
         this.page.off("response", recordSave)
     }
 
@@ -110,7 +115,7 @@ export class FlowPage extends BasePage {
     /** Same gestures as {@link executeWithInput}, but an execution page that never opens fails on a check rather than on the test timeout. */
     async executeWithInputAndExpectItsPage(value: string) {
         await this.executeDialog.getByTestId("monaco-editor").getByRole("textbox").fill(value)
-        await expect(this.executeDialogButton).toBeEnabled()
+        await expect(this.executeDialogButton, "the flow can be executed").toBeEnabled()
         await this.executeDialogButton.click()
 
         const executionUrl = /\/executions\/[^/]+\/[^/]+\/([A-Za-z0-9]+)/

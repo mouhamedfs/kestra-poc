@@ -46,6 +46,13 @@ export class FlowsPage extends BasePage {
         await this.page.waitForURL(new RegExp(`/flows/edit/[^/]+/${flowId}/edit`))
     }
 
+    /** Same gesture as {@link openFlow}, but a flow page that never opens fails on a check rather than on the test timeout. */
+    async openFlowAndExpectItsPage(flowId: string) {
+        await this.row(flowId).getByRole("link", {name: flowId, exact: true}).click()
+
+        await expect(this.page, `the page of flow ${flowId} opens`).toHaveURL(new RegExp(`/flows/edit/[^/]+/${flowId}/edit`))
+    }
+
     private async confirmBulkAction(path: string) {
         const accepted = this.page.waitForResponse(
             (response) => response.url().includes(path) && response.request().method() === "POST",

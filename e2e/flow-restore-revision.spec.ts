@@ -3,6 +3,9 @@ import {shared} from "./fixtures/shared"
 import {FLOW_TAB, FilesEditor} from "./namespace-files/namespace-files.helpers"
 import type {FlowsApi, StoredFlow} from "./api/flows.api"
 import type {ExecutionsApi} from "./api/executions.api"
+import type {ExecutionPage} from "./pages/execution.page"
+import type {FlowPage} from "./pages/flow.page"
+import type {FlowsPage} from "./pages/flows.page"
 import type {APIResponse, Locator} from "@playwright/test"
 import fs from "fs"
 import {fileURLToPath} from "url"
@@ -12,13 +15,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 const versionedFlowYaml = fs.readFileSync(path.resolve(__dirname, "./fixtures/flows/versioned.yaml"), "utf-8")
 const versionedFlowId = "my-versioned-flow-1"
-const taskId = "log_version_task"
 
 // Each version has its own description and its own logged message, so a content or an execution tells which version it comes from.
 const FIRST = "First version"
 const RESTORED = "Second version"
 const INTERMEDIATE = "Third version"
 const REPLACED = "Fourth version"
+
+// Only the version to replace has this task, so a restore that kept it would show in the content and in the next execution.
+const EXTRA_TASK = `  - id: log_extra_task
+    type: io.kestra.plugin.core.log.Log
+    message: "Extra task: {{ inputs.INPUT_A }}"
+`
 
 // Neither the oldest version nor the one just before the current one.
 const RESTORED_REVISION = 2
@@ -29,48 +37,139 @@ const VERSIONS_BEFORE_RESTORE = [
     {revision: 4, version: REPLACED},
 ]
 const NEW_REVISION = 5
+const VERSIONS_AFTER_RESTORE = [...VERSIONS_BEFORE_RESTORE, {revision: NEW_REVISION, version: RESTORED}]
 
 const sourceOf = (flowId: string, version: string) =>
-    versionedFlowYaml.replace(versionedFlowId, flowId).replaceAll(FIRST, version)
+    versionedFlowYaml.replace(versionedFlowId, flowId).replaceAll(FIRST, version) + (version === REPLACED ? EXTRA_TASK : "")
 
-const expectVersionShown = async (content: Locator, version: string) => {
-    await expect(content).toContainText(`description: "Purpose of ${version}"`)
-    await expect(content).toContainText(`message: "${version}: {{ inputs.INPUT_A }}"`)
-}
+/** What the answer holds, or the status and the text of the refusal: a refused read fails on the check that uses it, it never throws. */
+const answerOf = async <T extends object>(response: APIResponse, pick: (body: any) => T) => response.ok()
+    ? {status: response.status(), ...pick(await response.json())}
+    : {status: response.status(), body: await response.text()}
 
-// The reads below never throw on a refusal, so a missing flow, version or execution fails on a check that shows its HTTP status.
-const bodyOf = async (response: APIResponse) => response.ok() ? response.json() : undefined
-
-const expectOk = async (response: APIResponse, what: string) => {
-    expect(response.status(), `HTTP status of ${what}`).toBe(200)
+const expectAccepted = async (response: APIResponse, what: string) => {
+    expect(await answerOf(response, () => ({})), `answer of the server to ${what}`).toEqual({status: 200})
     return response.json()
 }
 
-const expectVersionReadableViaApi = async (flowsApi: FlowsApi, flowId: string, revision: number, version: string) => {
-    const stored = await expectOk(await flowsApi.requestFlowRevisionViaApi(shared.namespace, flowId, revision), `reading revision ${revision}`)
+const readFlow = async (flowsApi: FlowsApi, flowId: string) =>
+    answerOf(await flowsApi.requestFlowViaApi(shared.namespace, flowId), ({revision, source}) => ({revision, source}))
 
-    expect(stored.source).toBe(sourceOf(flowId, version))
+/** The lines on screen, in order: Monaco draws each one in its own element, which has no role, label or test attribute. */
+const expectVersionShown = async (content: Locator, flowId: string, version: string, where: string) => {
+    await expect(content.locator(".view-line"), `${where} shows the ${version}`).toHaveText(sourceOf(flowId, version).split("\n"))
+}
+
+const expectVersionsViaApi = async (flowsApi: FlowsApi, flowId: string) => {
+    expect(
+        await answerOf(await flowsApi.requestFlowRevisionsViaApi(shared.namespace, flowId), (stored: StoredFlow[]) => ({
+            versions: stored.map(({revision, source}) => ({revision, source})),
+        })),
+        "versions the server lists: those before the restore and exactly one more",
+    ).toEqual({
+        status: 200,
+        versions: VERSIONS_AFTER_RESTORE.map(({revision, version}) => ({revision, source: sourceOf(flowId, version)})),
+    })
+
+    for (const {revision, version} of VERSIONS_AFTER_RESTORE) {
+        expect(
+            await answerOf(await flowsApi.requestFlowRevisionViaApi(shared.namespace, flowId, revision), ({source}) => ({source})),
+            `content of revision ${revision} read alone, the ${version}`,
+        ).toEqual({status: 200, source: sourceOf(flowId, version)})
+    }
 }
 
 const startExecutionViaApi = async (executionsApi: ExecutionsApi): Promise<string> =>
-    (await expectOk(await executionsApi.requestExecutionViaApi(), "starting an execution")).id
+    (await expectAccepted(await executionsApi.requestExecutionViaApi(), "starting an execution")).id
 
-const expectExecutionSucceeded = async (executionsApi: ExecutionsApi, executionId: string) => {
+/** Every message the execution logged, whatever the task, so a task that should not run cannot go unseen. */
+const expectSucceededWithLogs = async (executionsApi: ExecutionsApi, executionId: string, messages: string[]) => {
     await expect.poll(
-        async () => (await executionsApi.requestStoredExecutionViaApi(executionId)).status(),
-        {message: `HTTP status of reading execution ${executionId}: it exists on the server`},
-    ).toBe(200)
-    await expect.poll(async () => (await bodyOf(await executionsApi.requestStoredExecutionViaApi(executionId)))?.state.current).toBe("SUCCESS")
+        async () => answerOf(await executionsApi.requestStoredExecutionViaApi(executionId), ({state}) => ({state: state.current})),
+        {message: `execution ${executionId} exists on the server and succeeds`},
+    ).toEqual({status: 200, state: "SUCCESS"})
+    await expect.poll(
+        async () => answerOf(await executionsApi.requestLogsViaApi(executionId), (logs: {message: string}[]) => ({
+            messages: logs.map(({message}) => message).toSorted(),
+        })),
+        {message: `messages logged by execution ${executionId}`},
+    ).toEqual({status: 200, messages: messages.toSorted()})
 }
 
-const expectLogged = async (executionsApi: ExecutionsApi, executionId: string, message: string) => {
-    await expect.poll(
-        async () => (await executionsApi.requestLogsViaApi(executionId)).status(),
-        {message: `HTTP status of reading the logs of execution ${executionId}`},
-    ).toBe(200)
-    await expect.poll(async () => (await bodyOf(await executionsApi.requestLogsViaApi(executionId)))
-        ?.filter((log: {taskId?: string}) => log.taskId === taskId)
-        .map((log: {message: string}) => log.message)).toEqual([message])
+const expectReplacedVersionHeldAndRun = async (flowsApi: FlowsApi, executionsApi: ExecutionsApi) => {
+    expect(await readFlow(flowsApi, executionsApi.flowId), "the flow holds the version to replace")
+        .toEqual({status: 200, revision: 4, source: sourceOf(executionsApi.flowId, REPLACED)})
+
+    await expectSucceededWithLogs(executionsApi, await startExecutionViaApi(executionsApi), [`${REPLACED}: test`, "Extra task: test"])
+}
+
+type Screen = {executionsApi: ExecutionsApi, flowsApi: FlowsApi, flowsPage: FlowsPage, flowPage: FlowPage, executionPage: ExecutionPage}
+
+/** The whole journey on screen; only the side the version is picked and restored from changes, and so the versions that side offers. */
+const restoreOnScreen = async (side: "left" | "right", offered: string[], {executionsApi, flowsApi, flowsPage, flowPage, executionPage}: Screen) => {
+    const flowId = executionsApi.flowId
+    const editor = new FilesEditor(flowPage.page)
+    const editorSource = editor.contentPanel(FLOW_TAB).getByTestId("monaco-editor-hidden-synced-textarea")
+    const pickedContent = side === "left" ? flowPage.selectedRevisionContent : flowPage.comparedRevisionContent
+
+    await test.step("Before the restore, the flow holds and runs the version to replace", async () => {
+        await expectReplacedVersionHeldAndRun(flowsApi, executionsApi)
+    })
+
+    await test.step(`Pick version 2 on the ${side} side of the Revisions tab`, async () => {
+        await flowsPage.gotoFilteredOn(flowId)
+        await flowsPage.openFlowAndExpectItsPage(flowId)
+        await flowPage.openRevisions()
+        await expectVersionShown(flowPage.comparedRevisionContent, flowId, REPLACED, "before the restore, the right side")
+        await flowPage.selectRevision(side, RESTORED_REVISION, offered)
+
+        await expectVersionShown(pickedContent, flowId, RESTORED, `the ${side} side`)
+    })
+
+    await test.step("Restore it", async () => {
+        await flowPage.restoreSelectedRevision(side, shared.namespace, flowId, RESTORED_REVISION)
+    })
+
+    await test.step("The flow holds exactly the content of version 2, as a new current version", async () => {
+        await expect.poll(() => readFlow(flowsApi, flowId), {message: "the flow holds the restored version"})
+            .toEqual({status: 200, revision: NEW_REVISION, source: sourceOf(flowId, RESTORED)})
+        await expect(flowPage.comparedRevision, "the restored version is the current one").toContainText(`Revision ${NEW_REVISION} (current)`)
+        await expectVersionShown(flowPage.comparedRevisionContent, flowId, RESTORED, "after the restore, the right side")
+    })
+
+    await test.step("Its editor shows the restored content without a reload", async () => {
+        await flowPage.openEditor()
+
+        await expectVersionShown(editor.editor(FLOW_TAB), flowId, RESTORED, "without a reload, the editor")
+        await expect(editorSource, "without a reload, the editor holds the restored content").toHaveValue(sourceOf(flowId, RESTORED))
+    })
+
+    await test.step("Its editor still shows it after a reload", async () => {
+        await flowPage.page.reload()
+
+        await expectVersionShown(editor.editor(FLOW_TAB), flowId, RESTORED, "after a reload, the editor")
+        await expect(editorSource, "after a reload, the editor holds the restored content").toHaveValue(sourceOf(flowId, RESTORED))
+    })
+
+    await test.step("The versions before the restore stay readable, and only one was added", async () => {
+        await flowPage.openRevisions()
+        await expect(flowPage.comparedRevision, "after a reload, no version came after the restored one").toContainText(`Revision ${NEW_REVISION} (current)`)
+
+        for (const {revision, version} of VERSIONS_BEFORE_RESTORE) {
+            await flowPage.selectRevision("left", revision, ["Revision 1", "Revision 2", "Revision 3", "Revision 4"])
+            await expectVersionShown(flowPage.selectedRevisionContent, flowId, version, `revision ${revision}, on the left side,`)
+        }
+        await expectVersionsViaApi(flowsApi, flowId)
+    })
+
+    await test.step("The next execution, started from its page, uses the restored content", async () => {
+        await flowPage.openExecuteDialog()
+        const executionId = await flowPage.executeWithInputAndExpectItsPage("after-restore")
+
+        await expectSucceededWithLogs(executionsApi, executionId, [`${RESTORED}: after-restore`])
+        await executionPage.openLogs()
+        await expect(executionPage.logMessages, `messages shown for execution ${executionId}`).toHaveText([`${RESTORED}: after-restore`])
+    })
 }
 
 test.describe("Restore an earlier version of a flow", () => {
@@ -79,7 +178,10 @@ test.describe("Restore an earlier version of a flow", () => {
 
     test.beforeEach(async ({executionsApi, flowsApi}) => {
         for (const version of [RESTORED, INTERMEDIATE, REPLACED]) {
-            await expectOk(await flowsApi.requestFlowUpdateViaApi(shared.namespace, executionsApi.flowId, sourceOf(executionsApi.flowId, version)), `saving ${version}`)
+            await expectAccepted(
+                await flowsApi.requestFlowUpdateViaApi(shared.namespace, executionsApi.flowId, sourceOf(executionsApi.flowId, version)),
+                `saving the ${version}`,
+            )
         }
     })
 
@@ -89,120 +191,40 @@ test.describe("Restore an earlier version of a flow", () => {
     })
 
     test("When I restore an earlier version of a flow, the flow takes back exactly the content of that version, the versions before stay readable, and the next execution uses the restored content", { tag: ["@journey-revenir-a-une-version-precedente-d-un-flow"] }, async ({executionsApi, flowsApi, flowsPage, flowPage, executionPage}) => {
-        const flowId = executionsApi.flowId
-        const editor = new FilesEditor(flowPage.page)
-        const editorSource = editor.contentPanel(FLOW_TAB).getByTestId("monaco-editor-hidden-synced-textarea")
+        await restoreOnScreen("left", ["Revision 1", "Revision 2", "Revision 3"], {executionsApi, flowsApi, flowsPage, flowPage, executionPage})
+    })
 
-        await test.step("Before the restore, the flow holds and runs the version to replace", async () => {
-            const current = await expectOk(await flowsApi.requestFlowViaApi(shared.namespace, flowId), "reading the flow")
-            expect(current.source).toBe(sourceOf(flowId, REPLACED))
-
-            const executionId = await startExecutionViaApi(executionsApi)
-            await expectLogged(executionsApi, executionId, `${REPLACED}: test`)
-        })
-
-        await test.step("Pick version 2 in the Revisions tab", async () => {
-            await flowsPage.gotoFilteredOn(flowId)
-            await flowsPage.openFlow(flowId)
-            await flowPage.openRevisions()
-            await expectVersionShown(flowPage.comparedRevisionContent, REPLACED)
-            await flowPage.selectRevision(RESTORED_REVISION)
-
-            await expectVersionShown(flowPage.selectedRevisionContent, RESTORED)
-        })
-
-        await test.step("Restore it", async () => {
-            await flowPage.restoreSelectedRevision(shared.namespace, flowId, RESTORED_REVISION)
-        })
-
-        await test.step("The flow holds exactly the content of version 2, as a new current version", async () => {
-            await expect.poll(
-                async () => (await flowsApi.requestFlowViaApi(shared.namespace, flowId)).status(),
-                {message: "HTTP status of reading the flow"},
-            ).toBe(200)
-            await expect.poll(async () => (await bodyOf(await flowsApi.requestFlowViaApi(shared.namespace, flowId)))?.source).toBe(sourceOf(flowId, RESTORED))
-            await expect(flowPage.comparedRevision).toContainText(`Revision ${NEW_REVISION} (current)`)
-            await expectVersionShown(flowPage.comparedRevisionContent, RESTORED)
-        })
-
-        await test.step("Its editor shows the restored content without a reload", async () => {
-            await flowPage.openEditor()
-
-            await expectVersionShown(editor.editor(FLOW_TAB), RESTORED)
-            await expect(editorSource).toHaveValue(sourceOf(flowId, RESTORED))
-        })
-
-        await test.step("Its editor still shows it after a reload", async () => {
-            await flowPage.page.reload()
-
-            await expectVersionShown(editor.editor(FLOW_TAB), RESTORED)
-            await expect(editorSource).toHaveValue(sourceOf(flowId, RESTORED))
-        })
-
-        await test.step("The versions before the restore stay readable", async () => {
-            await flowPage.openRevisions()
-
-            for (const {revision, version} of VERSIONS_BEFORE_RESTORE) {
-                await flowPage.selectRevision(revision)
-                await expectVersionShown(flowPage.selectedRevisionContent, version)
-                await expectVersionReadableViaApi(flowsApi, flowId, revision, version)
-            }
-        })
-
-        await test.step("The next execution, started from its page, uses the restored content", async () => {
-            await flowPage.openExecuteDialog()
-            const executionId = await flowPage.executeWithInputAndExpectItsPage("after-restore")
-
-            await expectExecutionSucceeded(executionsApi, executionId)
-            await expectLogged(executionsApi, executionId, `${RESTORED}: after-restore`)
-            await executionPage.openLogs()
-            await expect(executionPage.logMessages).toHaveText([`${RESTORED}: after-restore`])
-        })
+    test("When I restore an earlier version of a flow from the right side of the comparison, the flow takes back exactly the content of that version, the versions before stay readable, and the next execution uses the restored content", { tag: ["@journey-revenir-a-une-version-precedente-d-un-flow"] }, async ({executionsApi, flowsApi, flowsPage, flowPage, executionPage}) => {
+        await restoreOnScreen("right", ["Revision 1", "Revision 2", "Revision 4 (current)"], {executionsApi, flowsApi, flowsPage, flowPage, executionPage})
     })
 
     test("By the API, when I restore an earlier version of a flow, the flow takes back exactly the content of that version, the versions before stay readable, and the next execution uses the restored content", { tag: ["@journey-revenir-a-une-version-precedente-d-un-flow"] }, async ({executionsApi, flowsApi}) => {
         const flowId = executionsApi.flowId
 
         await test.step("Before the restore, the flow holds and runs the version to replace", async () => {
-            const current = await expectOk(await flowsApi.requestFlowViaApi(shared.namespace, flowId), "reading the flow")
-            expect(current.source).toBe(sourceOf(flowId, REPLACED))
-
-            const executionId = await startExecutionViaApi(executionsApi)
-            await expectLogged(executionsApi, executionId, `${REPLACED}: test`)
+            await expectReplacedVersionHeldAndRun(flowsApi, executionsApi)
         })
 
         // There is no restore endpoint: like the Restore button, read the version and save its content again.
         await test.step("Restore version 2", async () => {
-            const {source} = await expectOk(
+            const {source} = await expectAccepted(
                 await flowsApi.requestFlowRevisionViaApi(shared.namespace, flowId, RESTORED_REVISION),
                 `reading revision ${RESTORED_REVISION}`,
             )
-            await expectOk(await flowsApi.requestFlowUpdateViaApi(shared.namespace, flowId, source), "saving the restored content")
+            await expectAccepted(await flowsApi.requestFlowUpdateViaApi(shared.namespace, flowId, source), "saving the restored content")
         })
 
         await test.step("The flow holds exactly the content of version 2, as a new current version", async () => {
-            const restored = await expectOk(await flowsApi.requestFlowViaApi(shared.namespace, flowId), "reading the flow")
-
-            expect(restored.source).toBe(sourceOf(flowId, RESTORED))
-            expect(restored.revision).toBe(NEW_REVISION)
+            expect(await readFlow(flowsApi, flowId), "the flow holds the restored version")
+                .toEqual({status: 200, revision: NEW_REVISION, source: sourceOf(flowId, RESTORED)})
         })
 
-        await test.step("The versions before the restore stay readable", async () => {
-            const versions = [...VERSIONS_BEFORE_RESTORE, {revision: NEW_REVISION, version: RESTORED}]
-            const revisions: StoredFlow[] = await expectOk(await flowsApi.requestFlowRevisionsViaApi(shared.namespace, flowId), "listing the versions")
-
-            expect(revisions.map(({revision, source}) => ({revision, source})))
-                .toEqual(versions.map(({revision, version}) => ({revision, source: sourceOf(flowId, version)})))
-            for (const {revision, version} of versions) {
-                await expectVersionReadableViaApi(flowsApi, flowId, revision, version)
-            }
+        await test.step("The versions before the restore stay readable, and only one was added", async () => {
+            await expectVersionsViaApi(flowsApi, flowId)
         })
 
         await test.step("The next execution uses the restored content", async () => {
-            const executionId = await startExecutionViaApi(executionsApi)
-
-            await expectExecutionSucceeded(executionsApi, executionId)
-            await expectLogged(executionsApi, executionId, `${RESTORED}: test`)
+            await expectSucceededWithLogs(executionsApi, await startExecutionViaApi(executionsApi), [`${RESTORED}: test`])
         })
     })
 })
