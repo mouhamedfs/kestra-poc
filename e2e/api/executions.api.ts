@@ -105,6 +105,24 @@ export class ExecutionsApi extends BaseApi {
         return response.json()
     }
 
+    /** What one task of the execution logged. */
+    async getLogMessagesViaApi(executionId: string, taskId: string): Promise<string[]> {
+        const response = await this.request.get(`${this.apiUrl}/logs/${executionId}`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": ExecutionsApi.AUTH,
+            },
+        })
+
+        if (response.status() !== 200) {
+            throw new Error(`Reading logs of execution ${executionId} failed with HTTP ${response.status()}`)
+        }
+
+        return (await response.json())
+            .filter((log: {taskId?: string}) => log.taskId === taskId)
+            .map((log: {message: string}) => log.message)
+    }
+
     /** The executions the server holds for this helper's flow, whoever started them. */
     async searchExecutionIdsOfFlowViaApi(): Promise<string[]> {
         const response = await this.request.get(`${this.apiUrl}/executions/search`, {

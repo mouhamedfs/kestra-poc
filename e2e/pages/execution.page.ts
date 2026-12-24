@@ -20,6 +20,14 @@ export class ExecutionPage extends BasePage {
         await expect(this.page.locator(".execution-banner__status")).toHaveText(state)
     }
 
+    get logMessages() {
+        return this.page.locator(".log-message")
+    }
+
+    async openLogs() {
+        await this.page.getByRole("tab", {name: "Logs", exact: true}).click()
+    }
+
     async clickOnKillCurrentOnly() {
         await this.actionsMenu.click()
         await this.page.getByRole("menuitem", {name: "Kill current only"}).click()
