@@ -86,25 +86,30 @@ export class FlowsApi extends BaseApi {
         })
     }
 
-    /** Every version the server lists for the flow, with its content. */
-    async listFlowRevisionsViaApi(namespace: string, flowId: string): Promise<StoredFlow[]> {
-        const response = await this.request.get(`${this.apiUrl}/flows/${namespace}/${flowId}/revisions`, {
+    /** Asks the server for the current version of the flow and returns its raw answer. */
+    async requestFlowViaApi(namespace: string, flowId: string) {
+        return this.request.get(`${this.apiUrl}/flows/${namespace}/${flowId}`, {
+            headers: {
+                "Accept": "application/json",
+                "Authorization": FlowsApi.AUTH,
+            },
+            params: {source: "true"},
+        })
+    }
+
+    /** Asks the server for every version of the flow, with its content, and returns its raw answer. */
+    async requestFlowRevisionsViaApi(namespace: string, flowId: string) {
+        return this.request.get(`${this.apiUrl}/flows/${namespace}/${flowId}/revisions`, {
             headers: {
                 "Accept": "application/json",
                 "Authorization": FlowsApi.AUTH,
             },
         })
-
-        if (response.status() !== 200) {
-            throw new Error(`Listing revisions of flow ${namespace}.${flowId} failed with HTTP ${response.status()}`)
-        }
-
-        return response.json()
     }
 
-    /** Saves the flow with this content, which writes a new version. It is also the call the Restore button sends. */
-    async updateFlowViaApi(namespace: string, flowId: string, source: string) {
-        const response = await this.request.put(`${this.apiUrl}/flows/${namespace}/${flowId}`, {
+    /** Saves the flow with this content, which writes a new version, and returns the raw answer. It is also the call the Restore button sends. */
+    async requestFlowUpdateViaApi(namespace: string, flowId: string, source: string) {
+        return this.request.put(`${this.apiUrl}/flows/${namespace}/${flowId}`, {
             headers: {
                 "Content-Type": "application/x-yaml",
                 "Accept": "application/json",
@@ -112,10 +117,6 @@ export class FlowsApi extends BaseApi {
             },
             data: source,
         })
-
-        if (response.status() !== 200) {
-            throw new Error(`Update of flow ${namespace}.${flowId} failed with HTTP ${response.status()}: ${await response.text()}`)
-        }
     }
 
     async disableFlowViaApi(namespace: string, flowId: string) {

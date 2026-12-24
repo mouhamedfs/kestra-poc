@@ -106,4 +106,15 @@ export class FlowPage extends BasePage {
         await this.page.waitForURL(/\/executions\/[^/]+\/[^/]+\/[A-Za-z0-9]+/)
         return this.page.url().match(/\/executions\/[^/]+\/[^/]+\/([A-Za-z0-9]+)/)![1]
     }
+
+    /** Same gestures as {@link executeWithInput}, but an execution page that never opens fails on a check rather than on the test timeout. */
+    async executeWithInputAndExpectItsPage(value: string) {
+        await this.executeDialog.getByTestId("monaco-editor").getByRole("textbox").fill(value)
+        await expect(this.executeDialogButton).toBeEnabled()
+        await this.executeDialogButton.click()
+
+        const executionUrl = /\/executions\/[^/]+\/[^/]+\/([A-Za-z0-9]+)/
+        await expect(this.page, "the page of the new execution opens").toHaveURL(executionUrl)
+        return this.page.url().match(executionUrl)![1]
+    }
 }
