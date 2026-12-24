@@ -1,4 +1,5 @@
 import {expect} from "@playwright/test"
+import type {Response} from "@playwright/test"
 
 import {BasePage} from "./base.page"
 
@@ -16,6 +17,7 @@ export class FlowPage extends BasePage {
         return this.executeDialog.getByRole("button", {name: "Execute", exact: true})
     }
 
+    // The two sides are Monaco's own editors: same role, no label or test attribute, so only their class tells them apart.
     /** The left side of the comparison in the Revisions tab: the version picked with {@link selectRevision}. */
     get selectedRevisionContent() {
         return this.revisionDiff.locator(".editor.original")
@@ -42,25 +44,42 @@ export class FlowPage extends BasePage {
 
     async openEditor() {
         await this.page.getByRole("tab", {name: "Edit", exact: true}).click()
-        await this.page.waitForURL(/\/flows\/edit\/[^/]+\/[^/]+\/edit/)
+
+        await expect(this.page).toHaveURL(/\/flows\/edit\/[^/]+\/[^/]+\/edit/)
     }
 
     async selectRevision(revision: number) {
         await this.page.locator('[data-test="revision-left"]').click()
+
+        await expect.poll(
+            () => this.page.getByRole("option").getByText(/^\s*Revision \d+/).allInnerTexts(),
+            {message: `Revision ${revision} is offered in the list of versions`},
+        ).toContain(`Revision ${revision}`)
         await this.page.getByRole("option")
             .filter({has: this.page.getByText(`Revision ${revision}`, {exact: true})})
             .click()
     }
 
     /** Restores the version picked with {@link selectRevision}. */
-    async restoreSelectedRevision() {
-        await this.page.getByTestId("restore-left").click()
+    async restoreSelectedRevision(namespace: string, flowId: string, revision: number) {
+        const restoreButton = this.page.getByTestId("restore-left")
+        await expect(restoreButton).toBeEnabled()
+        await restoreButton.click()
 
-        const saved = this.page.waitForResponse(
-            (response) => /\/flows\/[^/]+\/[^/?]+\?/.test(response.url()) && response.request().method() === "PUT",
-        )
-        await this.page.getByRole("button", {name: "OK", exact: true}).click()
-        await saved
+        const confirmation = this.page.getByRole("dialog", {name: "Confirmation"})
+        await expect(confirmation).toContainText(`restore the revision ${revision}?`)
+
+        const saveStatuses: number[] = []
+        const recordSave = (response: Response) => {
+            if (response.request().method() === "PUT" && new URL(response.url()).pathname.endsWith(`/flows/${namespace}/${flowId}`)) {
+                saveStatuses.push(response.status())
+            }
+        }
+        this.page.on("response", recordSave)
+        await confirmation.getByRole("button", {name: "OK", exact: true}).click()
+
+        await expect.poll(() => saveStatuses, {message: "HTTP statuses of the saves the Restore button sent"}).toEqual([200])
+        this.page.off("response", recordSave)
     }
 
     async expectExecuteDialogOpen() {

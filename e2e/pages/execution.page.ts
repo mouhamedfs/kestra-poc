@@ -21,6 +21,7 @@ export class ExecutionPage extends BasePage {
     }
 
     get logMessages() {
+        // The message is a bare `pre`, with no role, label or test attribute of its own.
         return this.page.locator(".log-message")
     }
 

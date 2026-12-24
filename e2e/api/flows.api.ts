@@ -75,21 +75,15 @@ export class FlowsApi extends BaseApi {
         return response.json()
     }
 
-    /** The content one version of the flow holds, whichever version is the current one. */
-    async getFlowRevisionViaApi(namespace: string, flowId: string, revision: number): Promise<StoredFlow> {
-        const response = await this.request.get(`${this.apiUrl}/flows/${namespace}/${flowId}`, {
+    /** Asks the server for one version of the flow and returns its raw answer, a missing version included. */
+    async requestFlowRevisionViaApi(namespace: string, flowId: string, revision: number) {
+        return this.request.get(`${this.apiUrl}/flows/${namespace}/${flowId}`, {
             headers: {
                 "Accept": "application/json",
                 "Authorization": FlowsApi.AUTH,
             },
             params: {source: "true", revision},
         })
-
-        if (response.status() !== 200) {
-            throw new Error(`Reading revision ${revision} of flow ${namespace}.${flowId} failed with HTTP ${response.status()}`)
-        }
-
-        return response.json()
     }
 
     /** Every version the server lists for the flow, with its content. */
